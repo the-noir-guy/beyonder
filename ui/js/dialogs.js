@@ -412,7 +412,7 @@
     input.value = o.value || '';
     var row = h('div', { class: 'frow' }, h('div', { class: 'fw' }, h('div', { class: 'bi' }, input)));
     if (o.action) {
-      var btn = h('button', { class: 'bi btn', type: 'button', text: o.action.label });
+      var btn = h('button', { class: 'bi btn' + (o.action.label === 'Reset' ? ' destructive' : ''), type: 'button', text: o.action.label });
       btn.addEventListener('click', o.action.run);
       row.append(h('div', { class: 'bslot' }, h('div', { class: 'bwb' }, btn)));
     }
@@ -462,7 +462,7 @@
     if (p.locked) { nameF.input.readOnly = true; nameF.input.setAttribute('aria-readonly', 'true'); }
     nameF.input.addEventListener('input', function () { msgEl.textContent = ''; if (!picture && !p.avatar_url || picture === 'reset') paintAvatar(); });
 
-    var resetPic = h('button', { class: 'bi btn', type: 'button', text: 'Reset' });
+    var resetPic = h('button', { class: 'bi btn destructive', type: 'button', text: 'Reset' });
     resetPic.addEventListener('click', function () { picture = 'reset'; msgEl.textContent = ''; paintAvatar(); avBtn.focus(); });
     avBtn.addEventListener('click', pickAvatar);
     var avRow = h('div', { class: 'avrow' }, avBtn,
@@ -606,7 +606,7 @@
         content: [h('p', { class: 'dtext', text: o.text || '' })],
         buttons: [
           { label: 'Cancel', id: 'cancel', onClick: function (c) { c.close(false); } },
-          { label: o.confirmLabel || 'Confirm', id: 'ok', primary: true, onClick: function (c) { c.close(true); } }
+          { label: o.confirmLabel || 'Confirm', id: 'ok', primary: true, danger: !!o.danger, onClick: function (c) { c.close(true); } }
         ],
         onSubmit: function (c) { c.close(true); },
         onCancel: function (c) { c.close(false); },
@@ -641,8 +641,8 @@
   }
 
   // one button in the same frame, for actions (Export, Restore, Open)
-  function action(label, fn) {
-    var btn = h('button', { class: 'sgo', type: 'button', text: label });
+  function action(label, fn, danger) {
+    var btn = h('button', { class: 'sgo' + (danger ? ' destructive' : ''), type: 'button', text: label });
     btn.addEventListener('click', async function () {
       if (btn.disabled) return;
       btn.disabled = true;
@@ -745,6 +745,17 @@
     var onOff = [{ value: false, label: 'Off' }, { value: true, label: 'On' }];
     function pick(key) { return function (value) { return o.onChange(key, value); }; }
     var keyHint = h('div', { class: 'sts' });
+    var allHint = h('div', { class: 'sts' });
+    var allKey = keyField({ value: v.open_all_hotkey, status: 'local', hint: allHint, onSet: act.setOpenAllHotkey });
+    var allKeyRow = srow('Keys', allHint, allKey);
+    function setAllKeyEnabled(enabled) {
+      allKey.querySelector('button').disabled = !enabled;
+      allKeyRow.classList.toggle('setting-disabled', !enabled);
+      if (!enabled) allHint.textContent = 'Enable Open all profiles to configure';
+      else if (v.hotkey_enabled && v.hotkey === v.open_all_hotkey) { allHint.textContent = 'Conflicts with global hotkey — choose another'; allHint.classList.add('bad'); }
+      else { allHint.textContent = 'Click, then press the keys'; allHint.classList.remove('bad'); }
+    }
+    setAllKeyEnabled(v.open_all_enabled !== false);
 
     var content = h('div', { class: 'sbox sscroll' }, [
       ssec('General', [
@@ -761,8 +772,15 @@
           options: [{ value: 'tray', label: 'Hide to tray' }, { value: 'quit', label: 'Quit' }] }))
       ]),
       ssec('Profiles', [
+        srow('Active Profile Status', 'Highlight and bring open profiles to the front', seg({ label: 'Active Profile Status',
+          value: v.active_profile_status !== false, onPick: pick('active_profile_status'), options: onOff })),
         srow('Default sort', 'Order of the profile cards', seg({ label: 'Default sort', value: v.sort, onPick: pick('sort'),
           options: [{ value: 'manual', label: 'Manual' }, { value: 'most_used', label: 'Most used' }, { value: 'recent', label: 'Recent' }] }))
+      ]),
+      ssec('Open all profiles', [
+        srow('Open all profiles', 'Open every card in the selected browser', seg({ label: 'Open all profiles', value: v.open_all_enabled !== false,
+          onPick: async function (value) { var ok = await o.onChange('open_all_enabled', value); if (ok) setAllKeyEnabled(value); return ok; }, options: onOff })),
+        allKeyRow
       ]),
       ssec('Global hotkey', [
         srow('Hotkey', 'Show or hide Beyonder from anywhere', seg({ label: 'Global hotkey', value: !!v.hotkey_enabled,
@@ -771,7 +789,7 @@
       ]),
       ssec('Data', [
         srow('Backup', 'Save your data folder as a zip', action('Export', function () { return act.exportBackup(); })),
-        srow('Restore', 'Replace your data with a backup', action('Restore', function () { return act.restoreBackup(); })),
+        srow('Restore', 'Replace your data with a backup', action('Restore', function () { return act.restoreBackup(); }, true)),
         srow('Removed items', 'Bring back browsers and profiles', action('Open', function () { return act.removed(); }))
       ])
     ]);
@@ -827,6 +845,12 @@
         any = true;
         listEl.append(rowEl(b.name, 'Browser // ' + b.profiles + (b.profiles === 1 ? ' profile' : ' profiles'), [
           btn('Restore', function () { return restore('restore_browser', [b.name, 1000000], b.name); })
+        ]));
+      });
+      (r.groups || []).forEach(function (g) {
+        any = true;
+        listEl.append(rowEl('All profiles // ' + g.browser, 'Group removal // ' + g.count + (g.count === 1 ? ' profile' : ' profiles'), [
+          btn('Restore', function () { return restore('restore_profile_group', [g.browser, g.id], g.browser); })
         ]));
       });
       (r.profiles || []).forEach(function (p) {

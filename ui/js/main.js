@@ -5,7 +5,8 @@
   var stage = $('#stage'), elBrowsers = $('#browsers'), elViews = $('#views');
   var S = { browsers: [], stats: { browsers: 0, profiles: 0, launches: 0 }, current: null };
   var ST = { theme: 'system', autostart: true, minimize_after_launch: true, close_action: 'tray', sort: 'manual',
-             hotkey_enabled: false, hotkey: 'Ctrl+Alt+B', hotkey_status: 'off' };
+             hotkey_enabled: false, hotkey: 'Ctrl+Alt+B', hotkey_status: 'off',
+             active_profile_status: true, open_all_enabled: true, open_all_hotkey: 'Ctrl+Alt+A' };
 
   function pad2(n) { return String(n).padStart(2, '0'); }
   function cur() { return S.browsers.find(function (b) { return b.name === S.current; }) || null; }
@@ -37,7 +38,7 @@
         e.preventDefault();
         var items = [
           { label: 'Open', run: function () { openBrowser(b); } },
-          { label: 'Remove', run: function () { removeBrowser(b); } }
+          { label: 'Remove', danger: true, run: function () { removeBrowser(b); } }
         ];
         // the Default profile (it only starts the browser) can be brought back from here when it was removed
         if (!b.has_default) items.push({ label: 'Add to Profiles', run: function () { addDefaultProfile(b); } });
@@ -114,17 +115,21 @@
     var av = avatarEl(p);
     var btn = h('button', { class: 'cw rbp', type: 'button', 'aria-label': 'Launch ' + p.name },
       h('span', { class: 'c' }, av, h('span', { class: 'nm', text: p.name })),
-      h('span', { class: 'dtag', 'aria-hidden': 'true', text: '[ LINK LOST ]' }));
+      h('span', { class: 'dtag', 'aria-hidden': 'true', text: '[ LINK LOST ]' }),
+      h('span', { class: 'atag', 'aria-hidden': 'true', text: '[ ACTIVE ]' }));
     btn.addEventListener('click', function () { launch(b, p); });
     btn.addEventListener('contextmenu', function (e) {
       e.preventDefault();
+      e.stopPropagation();
       openMenu(e.clientX, e.clientY, [
+        { label: 'Open', run: function () { launch(b, p); } },
         { label: 'Edit', run: function () { editProfile(b, p); } },
-        { label: 'Remove', run: function () { removeProfile(b, p); } }
+        { label: 'Remove', danger: true, run: function () { removeProfile(b, p); } }
       ]);
     });
     var wrap = h('div', { class: 'cwrap' }, btn);
     wrap._p = p;
+    wrap._browser = b.name;
     wrap.style.setProperty('--dd', '-' + (Math.random() * 6).toFixed(2) + 's');   // so the infected cards do not flicker in sync
     setDead(wrap, !!p.dead);
     return wrap;
@@ -133,8 +138,39 @@
   // a card whose linked shortcut is gone: red border and the infected look (see .cwrap.dead in style.css)
   function setDead(wrap, dead) {
     wrap.classList.toggle('dead', !!dead);
+    paintActive(wrap);
+  }
+
+  var activeKeys = new Set(), activeBusy = false, activeGeneration = 0;
+  function profileIdentity(browser, key) { return JSON.stringify([browser, key]); }
+  function paintActive(wrap) {
+    if (!wrap._p) return;
+    var dead = wrap.classList.contains('dead');
+    var active = ST.active_profile_status && !dead && activeKeys.has(profileIdentity(wrap._browser, wrap._p.key));
+    wrap.classList.toggle('profile-active', active);
     var btn = wrap.querySelector('.cw');
-    if (btn && wrap._p) btn.setAttribute('aria-label', 'Launch ' + wrap._p.name + (dead ? ' (link lost)' : ''));
+    if (btn) btn.setAttribute('aria-label', (active ? 'Show ' : 'Launch ') + wrap._p.name + (dead ? ' (link lost)' : active ? ' (active)' : ''));
+  }
+  function paintActiveCards() {
+    elViews.querySelectorAll('.cwrap').forEach(paintActive);
+  }
+  async function refreshActive() {
+    if (!ST.active_profile_status || activeBusy || launching || document.hidden) return;
+    activeBusy = true;
+    var generation = activeGeneration;
+    try {
+      var r = await BYD.call('active_profiles');
+      if (r && r.ok && ST.active_profile_status && generation === activeGeneration) {
+        activeKeys = new Set((r.active || []).map(function (a) { return profileIdentity(a[0], a[1]); }));
+        paintActiveCards();
+      }
+    } finally { activeBusy = false; }
+  }
+  function activeSettingChanged() {
+    activeGeneration++;
+    activeKeys.clear();
+    paintActiveCards();
+    if (ST.active_profile_status) refreshActive();
   }
 
   var deadBusy = false, deadLast = 0;
@@ -336,6 +372,7 @@
     S.current = target;
     var newIdx = idxOf(target);
     renderAll({ animate: changed, dir: newIdx >= prevIdx ? 1 : -1, keepScroll: !changed });
+    refreshActive();
     return true;
   }
 
@@ -426,12 +463,15 @@
     var m = h('div', { id: 'menu', role: 'menu' }, h('div', { class: 'mborder' }, h('div', { class: 'mclip' },
       items.map(function (it) {
         var b = h('button', { class: 'mi' + (it.danger ? ' danger' : '') + (it.active ? ' active' : ''), type: 'button', role: 'menuitem', text: it.label });
-        b.addEventListener('click', function () { closeMenu(); it.run(); });
+        b.disabled = !!it.disabled;
+        b.addEventListener('click', function () { if (!it.disabled) { closeMenu(); it.run(); } });
         return b;
       }))));
     $('#menu-layer').append(m);
     var p = BYD.stagePoint(cx, cy);
-    var w = 172, hgt = items.length * 34 + 16;
+    var w = items.some(function (it) { return it.label.length > 14; }) ? 248 : 172;
+    m.style.width = w + 'px';
+    var hgt = items.length * 34 + 16;
     m.style.left = Math.max(6, Math.min(p.x, BYD.W - w - 6)) + 'px';
     m.style.top = Math.max(6, Math.min(p.y, BYD.H - hgt - 6)) + 'px';
     menuEl = m;
@@ -453,6 +493,17 @@
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && menuEl) closeMenu(); });
   window.addEventListener('resize', closeMenu);
   window.addEventListener('wheel', closeMenu, { passive: true });
+
+  $('#panel').addEventListener('contextmenu', function (e) {
+    if (e.target.closest('.cwrap') || $('#main-ui').inert) return;
+    e.preventDefault();
+    var b = cur();
+    if (!b) return;
+    var items = [];
+    if (ST.open_all_enabled) items.push({ label: 'Open all Profiles', disabled: !b.profiles.length || launching, run: function () { launchAll(b); } });
+    items.push({ label: 'Remove all Profiles', danger: true, disabled: !b.profiles.length || launching, run: function () { removeAll(b); } });
+    openMenu(e.clientX, e.clientY, items);
+  });
 
   // ───────── actions ─────────
   // the Add button: scans this PC for browsers and lets you pick which ones to add
@@ -509,6 +560,24 @@
       }
     });
   }
+  async function removeAll(b) {
+    if (launching || !b.profiles.length) return;
+    var ok = await BYD.dialogs.confirm({
+      title: '[ ARE YOU SURE? ]',
+      text: 'Remove all ' + b.profiles.length + ' profile cards for ' + b.name + ' from Beyonder? Your browser profiles and files will not be changed. You can restore the group in Settings.',
+      confirmLabel: 'Remove', danger: true
+    });
+    if (!ok) return;
+    var r = await BYD.call('remove_all_profiles', b.name);
+    if (!applyState(r, { select: b.name })) {
+      if (r && r.error && !r.internal) BYD.dialogs.notice('Could not remove profiles', r.error);
+      return;
+    }
+    BYD.toast({ text: r.count + ' profiles removed // ' + b.name, onUndo: async function () {
+      var result = await BYD.call('restore_profile_group', b.name, r.group_id);
+      if (!applyState(result, { select: b.name })) failedRestore(result);
+    } });
+  }
   var launching = false;
   async function launch(b, p) {
     if (launching) return;
@@ -517,12 +586,29 @@
       var r = await BYD.call('launch_profile', b.name, p.key);
       if (r.ok && r.stats) {
         S.stats = r.stats;
-        p.uses = (p.uses || 0) + 1;                 // the card order only follows this on the next redraw
-        p.last = Date.now() / 1000;
+        if (r.launched !== false) {
+          p.uses = (p.uses || 0) + 1;             // only new windows count as launches
+          p.last = Date.now() / 1000;
+        }
         renderStats();
       } else if (r.notice) { BYD.dialogs.notice(r.notice.title, r.notice.text); refreshDead(true); }
       else if (r.error && !r.internal) { BYD.dialogs.notice('Couldn\'t open it', r.error); refreshDead(true); }
-    } finally { launching = false; }
+    } finally { launching = false; refreshActive(); }
+  }
+  async function launchAll(b) {
+    if (!ST.open_all_enabled || launching || !b || !b.profiles.length) return;
+    launching = true;
+    try {
+      var cards = Array.from(elViews.querySelectorAll('.cwrap')).filter(function (w) { return w._browser === b.name; });
+      var r = await BYD.call('launch_all_profiles', b.name, cards.map(function (w) { return w._p.key; }));
+      if (r && r.ok) {
+        S.stats = r.stats;
+        var launched = new Set(r.launched || []);
+        b.profiles.forEach(function (p) { if (launched.has(p.key)) { p.uses = (p.uses || 0) + 1; p.last = Date.now() / 1000; } });
+        renderStats();
+        if (r.failed && r.failed.length) BYD.dialogs.notice('Some profiles could not open', r.failed.join('\n'));
+      } else if (r && r.error && !r.internal) BYD.dialogs.notice('Could not open profiles', r.error);
+    } finally { launching = false; refreshActive(); }
   }
   $('#add-profile').addEventListener('click', addProfiles);
 
@@ -562,8 +648,26 @@
     if (next !== at || at < 0) cards[next].focus();
   }
 
+  function shortcutText(e) {
+    var code = e.code || '', key = '';
+    if (/^Key[A-Z]$/.test(code)) key = code.slice(3);
+    else if (/^Digit[0-9]$/.test(code)) key = code.slice(5);
+    else if (/^F([1-9]|1[0-2])$/.test(code)) key = code;
+    else if (code === 'Space') key = 'Space';
+    var parts = [];
+    if (e.ctrlKey) parts.push('Ctrl');
+    if (e.altKey) parts.push('Alt');
+    if (e.shiftKey) parts.push('Shift');
+    if (e.metaKey) parts.push('Win');
+    return key ? parts.concat(key).join('+') : '';
+  }
   document.addEventListener('keydown', function (e) {
     if (e.defaultPrevented || e.isComposing || mainBlocked() || typing(e.target)) return;
+    if (ST.open_all_enabled && document.hasFocus() && shortcutText(e) === ST.open_all_hotkey) {
+      e.preventDefault();
+      if (!e.repeat) launchAll(cur());
+      return;
+    }
     if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
       var m = /^(?:Digit|Numpad)([1-9])$/.exec(e.code || '');
       if (m) {
@@ -581,8 +685,8 @@
   });
 
   // a shortcut can disappear while Beyonder sits in the tray: look again whenever the window comes back
-  window.addEventListener('focus', function () { refreshDead(); });
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) refreshDead(); });
+  window.addEventListener('focus', function () { refreshDead(); refreshActive(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { refreshDead(); refreshActive(); } });
 
   // ───────── drag to reorder: browsers in the top row, profile cards in the panel ─────────
   // Pointer based (the stage is scaled, so native drag and drop would misplace things). The card follows the
@@ -767,6 +871,9 @@
     ST.hotkey_enabled = !!st.hotkey_enabled;
     ST.hotkey = st.hotkey || 'Ctrl+Alt+B';
     ST.hotkey_status = st.hotkey_status || 'off';
+    ST.active_profile_status = st.active_profile_status !== false;
+    ST.open_all_enabled = st.open_all_enabled !== false;
+    ST.open_all_hotkey = st.open_all_hotkey || 'Ctrl+Alt+A';
   }
 
   async function loadTheme() {
@@ -801,6 +908,7 @@
     ST[key] = value;
     if (r.hotkey_status) ST.hotkey_status = r.hotkey_status;
     if (key === 'sort') showPanel({ keepScroll: true });
+    if (key === 'active_profile_status') activeSettingChanged();
     return true;
   }
 
@@ -814,10 +922,20 @@
     return { ok: false, error: (r && r.error) || 'Could not set that shortcut.' };
   }
 
+  async function setOpenAllHotkey(keys) {
+    var r = await BYD.call('set_open_all_hotkey', keys);
+    if (r && r.ok) {
+      ST.open_all_hotkey = r.open_all_hotkey;
+      return { ok: true, keys: r.open_all_hotkey, status: 'local' };
+    }
+    return { ok: false, error: (r && r.error) || 'Could not set that shortcut.' };
+  }
+
   // the settings and the state of a restored backup replace everything on screen
   function adoptSettings(st) {
     if (!st) return;
     takeSettings(st);
+    activeSettingChanged();
     BYD.theme.mode = st.theme;
     BYD.switchTheme(st.resolved);
   }
@@ -839,7 +957,7 @@
       title: '[ RESTORE BACKUP? ]',
       text: 'Everything in your data folder is replaced with this backup:\n' + pick.path +
         '\n\nA copy of your current data is saved next to the data folder first.',
-      confirmLabel: 'Restore'
+      confirmLabel: 'Restore', danger: true
     });
     if (!ok) return;
     var r = await BYD.call('restore_backup', pick.path);
@@ -865,7 +983,7 @@
     settingsCtl = BYD.dialogs.settings({
       values: ST,
       onChange: changeSetting,
-      actions: { setHotkey: setHotkey, exportBackup: exportBackup, restoreBackup: restoreBackup, removed: openRemoved }
+      actions: { setHotkey: setHotkey, setOpenAllHotkey: setOpenAllHotkey, exportBackup: exportBackup, restoreBackup: restoreBackup, removed: openRemoved }
     });
     settingsCtl.whenClosed.then(function () { settingsCtl = null; });
   }
@@ -931,6 +1049,8 @@
       BYD.showError('Could not load your data: ' + (r.error || 'unknown error'));
     }
     renderAll({});
+    refreshActive();
+    setInterval(refreshActive, 1000);
     await BYD.fontsReady();
     updateExtra();
     intro();

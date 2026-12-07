@@ -136,10 +136,10 @@
     (spec.buttons || []).forEach(function (b) {
       var btn;
       if (b.primary) {
-        btn = h('button', { class: 'wbtn', type: 'button', text: b.label });
+        btn = h('button', { class: 'wbtn' + (b.danger ? ' destructive' : ''), type: 'button', text: b.label });
         btnRow.append(h('div', { class: 'bslot' }, h('div', { class: 'wb' }, btn)));
       } else {
-        btn = h('button', { class: 'bi btn', type: 'button', text: b.label });
+        btn = h('button', { class: 'bi btn' + (b.danger ? ' destructive' : ''), type: 'button', text: b.label });
         btnRow.append(h('div', { class: 'bslot' }, h('div', { class: 'bwb' }, btn)));
       }
       btn.addEventListener('click', function () { if (!ctl.busy && !ctl.animating) b.onClick(ctl); });

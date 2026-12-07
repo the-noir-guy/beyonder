@@ -22,6 +22,8 @@ import queue
 import zipfile
 import threading
 import subprocess
+import uuid
+from active_windows import WindowTracker
 from ctypes import wintypes
 from pathlib import Path
 
@@ -52,6 +54,8 @@ THEME_BG = {"dark": "#000000", "light": "#f4f4f4"}     # window background befor
 SETTING_CHOICES = {                                         # settings the page may change through set_setting
     "autostart": (True, False),
     "hotkey_enabled": (True, False),
+    "active_profile_status": (True, False),
+    "open_all_enabled": (True, False),
     "minimize_after_launch": (True, False),
     "close_action": ("tray", "quit"),
     "sort": ("manual", "most_used", "recent"),
@@ -733,7 +737,8 @@ class Settings:
     """data/settings.json: theme, autostart, launch behaviour, Cross button, default sort and the global hotkey."""
 
     DEFAULTS = {"theme": "system", "autostart": True, "minimize_after_launch": True, "close_action": "tray",
-                "sort": "manual", "hotkey_enabled": False, "hotkey": "Ctrl+Alt+B"}
+                "sort": "manual", "hotkey_enabled": False, "hotkey": "Ctrl+Alt+B",
+                "active_profile_status": True, "open_all_enabled": True, "open_all_hotkey": "Ctrl+Alt+A"}
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -749,7 +754,7 @@ class Settings:
                     saved = json.load(f)
                 if saved.get("theme") in ("light", "dark", "system"):
                     self.data["theme"] = saved["theme"]
-                for key in ("autostart", "minimize_after_launch", "hotkey_enabled"):
+                for key in ("autostart", "minimize_after_launch", "hotkey_enabled", "active_profile_status", "open_all_enabled"):
                     if isinstance(saved.get(key), bool):
                         self.data[key] = saved[key]
                 if saved.get("close_action") in ("tray", "quit"):
@@ -759,6 +764,9 @@ class Settings:
                 parsed = parse_hotkey(saved.get("hotkey"))
                 if parsed:
                     self.data["hotkey"] = parsed[0]
+                parsed = parse_hotkey(saved.get("open_all_hotkey"))
+                if parsed:
+                    self.data["open_all_hotkey"] = parsed[0]
             except FileNotFoundError:
                 pass
             except Exception:
@@ -2162,6 +2170,9 @@ class Store:
         self._listed = set()            # ids of the tiles the popup shows right now
         self._profile_scan = {}         # browser -> {key: profile as read from the browser}, for add_profiles
         self.missing = {}               # browser -> keys of imported profiles the browser no longer has (set by the sync)
+        self.settings = None
+        self.window_tracker = WindowTracker()
+        self.launch_lock = threading.RLock()
 
     # paths
     @staticmethod
@@ -2191,12 +2202,30 @@ class Store:
             log.exception("Could not read imported.json of %s", browser)
             return None
 
-    def _save_profiles(self, browser, profiles):
-        """imported.json is only created once the browser has at least one profile."""
+    def _removed_groups(self, browser):
+        """Group snapshots share imported.json so a bulk removal is one atomic write."""
+        try:
+            with open(self.profiles_path(browser), "r", encoding="utf-8") as f:
+                raw = json.load(f).get("removed_groups", [])
+            return [{"id": g["id"], "profiles": clean_profiles(g.get("profiles", []))}
+                    for g in raw if isinstance(g, dict) and isinstance(g.get("id"), str)]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+
+    def _save_profiles(self, browser, profiles, groups=None):
+        """Keep v16's profiles field; prune restored/re-imported members from group snapshots."""
         path = self.profiles_path(browser)
-        if not profiles and not os.path.isfile(path):
+        if not profiles and not os.path.isfile(path) and not groups:
             return
-        write_json_atomic(path, {"profiles": clean_profiles(profiles)})
+        profiles = clean_profiles(profiles)
+        have = {p["key"] for p in profiles}
+        groups = self._removed_groups(browser) if groups is None else groups
+        kept = []
+        for g in groups:
+            remaining = [p for p in g["profiles"] if p["key"] not in have]
+            if remaining:
+                kept.append({"id": g["id"], "profiles": remaining})
+        write_json_atomic(path, {"profiles": profiles, "removed_groups": kept})
 
     def _load_db(self):
         try:
@@ -2499,6 +2528,30 @@ class Store:
             b["profiles"] = [p for p in b["profiles"] if p is not d]    # the folder stays
             self._save_profiles(browser, b["profiles"])
             self._note_removed_profile(browser, d)
+
+    def remove_all_profiles(self, browser):
+        with self.lock:
+            b = self._browser(browser)
+            if not b["profiles"]:
+                raise UserError("There are no profiles to remove.")
+            group = {"id": uuid.uuid4().hex, "profiles": list(b["profiles"])}
+            groups = self._removed_groups(browser) + [group]
+            self._save_profiles(browser, [], groups)
+            b["profiles"] = []
+            return group["id"], len(group["profiles"])
+
+    def restore_profile_group(self, browser, group_id):
+        with self.lock:
+            b = self._browser(browser)
+            groups = self._removed_groups(browser)
+            group = next((g for g in groups if g["id"] == group_id), None)
+            if group is None:
+                raise UserError("That group has already been restored or re-added.")
+            have = {p["key"] for p in b["profiles"]}
+            fresh = [p for p in group["profiles"] if p["key"] not in have]
+            restored = b["profiles"] + fresh
+            self._save_profiles(browser, restored, [g for g in groups if g["id"] != group_id])
+            b["profiles"] = restored
 
     def reload(self):
         """Reads everything from disk again (after a backup was restored)."""
@@ -2803,7 +2856,7 @@ class Store:
         """Browsers and profiles that were removed (their folders are still on disk)."""
         with self.lock:
             active = {b["name"].lower() for b in self.db}
-            browsers, profiles = [], []
+            browsers, profiles, groups = [], [], []
             try:
                 names = sorted(os.listdir(DATA_DIR), key=str.lower)
             except OSError:
@@ -2816,6 +2869,12 @@ class Store:
                                  "profiles": len(self._load_profiles(name) or [])})
             for b in self.db:
                 have = {p["key"] for p in b["profiles"]}
+                grouped = set()
+                for g in self._removed_groups(b["name"]):
+                    keys = {p["key"] for p in g["profiles"]} - have - grouped
+                    if keys:
+                        groups.append({"browser": b["name"], "id": g["id"], "count": len(keys)})
+                        grouped.update(keys)
                 try:
                     kids = sorted(os.listdir(self.folder(b["name"])), key=str.lower)
                 except OSError:
@@ -2825,11 +2884,11 @@ class Store:
                     if not os.path.isdir(folder):
                         continue
                     data = self._removed_profile_data(folder)
-                    if data is None or data["key"] in have or safe_key(data["key"]).lower() != kid.lower():
+                    if data is None or data["key"] in have or data["key"] in grouped or safe_key(data["key"]).lower() != kid.lower():
                         continue
                     profiles.append({"browser": b["name"], "key": data["key"], "name": data["name"], "data": data,
                                      "avatar_url": file_url(os.path.join(folder, "avatar.png"))})
-            return {"browsers": browsers, "profiles": profiles}
+            return {"browsers": browsers, "profiles": profiles, "groups": groups}
 
     def restore_browser(self, name, index):
         """Undo of Remove: the folder (icon, profiles) was kept, so the browser only has to be listed again."""
@@ -2884,26 +2943,51 @@ class Store:
             exe = self._browser(name)["exe"]
         return spawn_browser(exe, [])
 
+    def _window_records(self):
+        with self.lock:
+            return [{"name": b["name"], "exe": b["exe"], "kind": browser_kind(b["name"], b["exe"]),
+                     "data_dir": b.get("data_dir", ""),
+                     "profiles": [dict(p, dead=p["key"] in self.missing.get(b["name"], ())) for p in b["profiles"]]}
+                    for b in self.db if os.path.isfile(b["exe"])]
+
+    def active_profiles(self):
+        if not self.settings or not self.settings.get("active_profile_status"):
+            return []
+        return self.window_tracker.active(self._window_records())
+
     def launch(self, browser, key):
-        """Starts the browser with the profile's arguments. Returns the new launch count, or None when it can't start."""
-        with self.lock:
-            b = self._browser(browser)
-            p = self._profile(b, key)
-            if key in self.missing.get(browser, ()):
-                raise UserError("This profile no longer exists in the browser.")
-            exe, args = b["exe"], [str(a) for a in (p.get("args") or [])]
-        if not spawn_browser(exe, args):
-            return None
-        with self.lock:
-            self.launches += 1
-            use = self.usage.setdefault(browser, {}).setdefault(key, {"n": 0, "last": 0.0})
-            use["n"] += 1
-            use["last"] = time.time()
-            try:
-                self._save_stats()
-            except Exception:
-                log.exception("Could not save stats.json")
-            return self.launches
+        """Returns 'launched', 'focused' or None; only new launches count in statistics."""
+        with self.launch_lock:
+            with self.lock:
+                b = self._browser(browser)
+                p = dict(self._profile(b, key))
+                if key in self.missing.get(browser, ()):
+                    raise UserError("This profile no longer exists in the browser.")
+                exe, args = b["exe"], [str(a) for a in (p.get("args") or [])]
+            if not os.path.isfile(exe):
+                return None
+            if self.settings and self.settings.get("active_profile_status"):
+                records = self._window_records()
+                record = next((r for r in records if r["name"] == browser), None)
+                if record is None:
+                    return None
+                outcome = self.window_tracker.launch_or_focus(records, record, p, lambda: spawn_browser(exe, args))
+                if outcome == "focus_blocked":
+                    raise UserError("That profile is already open, but Windows would not bring it to the foreground.")
+            else:
+                outcome = "launched" if spawn_browser(exe, args) else None
+            if outcome != "launched":
+                return outcome
+            with self.lock:
+                self.launches += 1
+                use = self.usage.setdefault(browser, {}).setdefault(key, {"n": 0, "last": 0.0})
+                use["n"] += 1
+                use["last"] = time.time()
+                try:
+                    self._save_stats()
+                except Exception:
+                    log.exception("Could not save stats.json")
+            return outcome
 
 
 # ───────────────────────────── the JS API ─────────────────────────────
@@ -3145,6 +3229,7 @@ class Api:
         self._chrome = chrome
         self._shell = shell
         self._settings = settings
+        self._store.settings = settings
         self._window = None
 
     def _state_result(self):
@@ -3166,7 +3251,9 @@ class Api:
                 "minimize_after_launch": bool(s.get("minimize_after_launch")),
                 "close_action": s.get("close_action"), "sort": s.get("sort"),
                 "hotkey_enabled": bool(s.get("hotkey_enabled")), "hotkey": s.get("hotkey"),
-                "hotkey_status": self._shell.hotkey_status}
+                "hotkey_status": self._shell.hotkey_status,
+                "active_profile_status": s.get("active_profile_status"),
+                "open_all_enabled": s.get("open_all_enabled"), "open_all_hotkey": s.get("open_all_hotkey")}
 
     @guarded
     def get_settings(self):
@@ -3179,6 +3266,10 @@ class Api:
             raise UserError("Unknown setting.")
         if key == "autostart" and not set_autostart(bool(value)):
             raise UserError("Couldn't update the Windows startup entry.")
+        if key == "open_all_enabled" and value and self._settings.get("hotkey_enabled") and self._settings.get("open_all_hotkey") == self._settings.get("hotkey"):
+            raise UserError("Choose a different shortcut from the global hotkey.")
+        if key == "hotkey_enabled" and value and self._settings.get("open_all_enabled") and self._settings.get("open_all_hotkey") == self._settings.get("hotkey"):
+            raise UserError("Choose a different shortcut from Open all profiles.")
         if key == "hotkey_enabled":
             problem = self._shell.apply_hotkey(enabled=bool(value))
             if problem:
@@ -3193,12 +3284,26 @@ class Api:
         parsed = parse_hotkey(keys)
         if parsed is None:
             raise UserError("Use Ctrl, Alt or Win together with a letter, a number or an F key.")
+        if self._settings.get("open_all_enabled") and parsed[0] == self._settings.get("open_all_hotkey"):
+            raise UserError("That shortcut is already used by Open all profiles.")
         if self._settings.get("hotkey_enabled"):
             problem = self._shell.apply_hotkey(keys=parsed[0])
             if problem:
                 self._shell.apply_hotkey()          # put the previous shortcut back
                 raise UserError(problem)
         self._settings.set("hotkey", parsed[0])
+        return self._settings_payload()
+
+    @guarded
+    def set_open_all_hotkey(self, keys):
+        parsed = parse_hotkey(keys)
+        if parsed is None:
+            raise UserError("Use Ctrl, Alt or Win together with a letter, number, Space or F key.")
+        if self._settings.get("hotkey_enabled") and parsed[0] == self._settings.get("hotkey"):
+            raise UserError("That shortcut is already used by the global hotkey.")
+        if re.fullmatch(r"Ctrl\+[1-9]", parsed[0]):
+            raise UserError("Ctrl+1 through Ctrl+9 are reserved for switching browsers.")
+        self._settings.set("open_all_hotkey", parsed[0])
         return self._settings_payload()
 
     @guarded
@@ -3244,9 +3349,25 @@ class Api:
         return self._state_result()
 
     @guarded
+    def remove_all_profiles(self, browser):
+        group_id, count = self._store.remove_all_profiles(browser)
+        out = self._state_result()
+        out.update(group_id=group_id, count=count)
+        return out
+
+    @guarded
+    def restore_profile_group(self, browser, group_id):
+        self._store.restore_profile_group(browser, group_id)
+        return self._state_result()
+
+    @guarded
+    def active_profiles(self):
+        return {"ok": True, "active": self._store.active_profiles()}
+
+    @guarded
     def launch_profile(self, browser, key):
-        count = self._store.launch(browser, key)
-        if count is None:
+        outcome = self._store.launch(browser, key)
+        if outcome is None:
             return {"ok": False, "notice": {
                 "title": "Couldn't open it",
                 "text": "That browser was moved or uninstalled, so this profile cannot be opened."}}
@@ -3256,7 +3377,42 @@ class Api:
             except Exception:
                 log.exception("Minimize after launch failed")
         self._shell.refresh_tray()          # the launched profile is now the newest entry under Recent
-        return {"ok": True, "stats": self._store.state()["stats"]}
+        return {"ok": True, "stats": self._store.state()["stats"], "launched": outcome == "launched"}
+
+    @guarded
+    def launch_all_profiles(self, browser, keys=None):
+        if not self._settings.get("open_all_enabled"):
+            raise UserError("Open all profiles is disabled in Settings.")
+        with self._store.launch_lock:
+            with self._store.lock:
+                b = self._store._browser(browser)
+                profiles = {p["key"]: p["name"] for p in b["profiles"]}
+            # The UI supplies the card order; only keys from this browser are accepted.
+            order = [k for k in dict.fromkeys(keys or []) if k in profiles]
+            order.extend(k for k in profiles if k not in order)
+            launched, focused, failed = [], [], []
+            for key in order:
+                try:
+                    outcome = self._store.launch(browser, key)
+                    if outcome == "launched":
+                        launched.append(key)
+                    elif outcome == "focused":
+                        focused.append(key)
+                    else:
+                        failed.append(profiles[key] + ": browser unavailable")
+                except UserError as ex:
+                    failed.append(profiles[key] + ": " + str(ex))
+                except Exception:
+                    log.exception("Bulk launch failed for %s / %s", browser, key)
+                    failed.append(profiles[key] + ": launch failed")
+            if (launched or focused) and self._settings.get("minimize_after_launch"):
+                try:
+                    self._chrome.minimize()
+                except Exception:
+                    log.exception("Minimize after bulk launch failed")
+            self._shell.refresh_tray()
+            return {"ok": True, "stats": self._store.state()["stats"], "launched": launched,
+                    "focused": focused, "failed": failed}
 
     @guarded
     def reorder_browsers(self, names):
