@@ -62,7 +62,7 @@ Unzip it and run `Beyonder.exe`. No Python needed. All versions are on the [Rele
 3. On the first run the app installs `pywebview`, `Pillow` and `pystray` by itself. This needs internet and takes a short while before the window appears. If it fails, run:
 
    ```
-   pip install pywebview Pillow pystray
+   pip install pyinstaller pywebview Pillow pystray
    ```
 
 If WebView2 is missing, a message box shows the download link.
